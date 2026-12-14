@@ -12,10 +12,27 @@ on:
           - ubuntu:22.04
           - rockylinux:8
           - debian:12
+      arch:
+        description: '目标架构（all 分别构建两份离线镜像）'
+        required: true
+        default: 'amd64'
+        type: choice
+        options:
+          - amd64
+          - arm64
+          - all
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(inputs.arch == 'all' && '["amd64","arm64"]' || format('["{0}"]', inputs.arch)) }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-22.04' }}
+    env:
+      BASE_IMAGE: ${{ inputs.base_image }}
+      PLATFORM: linux/${{ matrix.arch }}
+      ARCHIVE: mediakit-docker-${{ matrix.arch }}.tar.gz
 
     steps:
       - name: 检出代码
@@ -63,7 +80,7 @@ jobs:
           RUN if command -v apt-get > /dev/null; then \
                 apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y git gcc g++ make cmake perl autoconf automake libtool ca-certificates pkg-config; \
               elif command -v dnf > /dev/null; then \
-                dnf install -y git gcc gcc-c++ make cmake perl-core autoconf automake libtool ca-certificates findutils pkgconfig; \
+                dnf --enablerepo=powertools install -y git gcc gcc-c++ libstdc++-static make cmake perl-core autoconf automake libtool ca-certificates findutils pkgconfig; \
               elif command -v yum > /dev/null; then \
                 yum install -y git gcc gcc-c++ make cmake perl autoconf automake libtool ca-certificates findutils pkgconfig; \
               fi
@@ -74,7 +91,7 @@ jobs:
           # 编译 OpenSSL
           RUN mkdir -p ${STAGING_DIR} && \
               cd 3rdpart/openssl && \
-              ./Configure linux-x86_64 no-shared no-tests --prefix=${STAGING_DIR} && \
+              ./config no-shared no-tests --prefix=${STAGING_DIR} --libdir=lib && \
               make -j$(nproc) && \
               make install_sw
 
@@ -82,7 +99,7 @@ jobs:
           RUN cd 3rdpart/libsrtp && \
               export CFLAGS="${CFLAGS:-} -fcommon" && \
               if [ ! -f configure ]; then ./autogen.sh; fi && \
-              ./configure \
+              LIBS='-ldl -lpthread' ./configure \
                 --prefix=${STAGING_DIR} \
                 --enable-openssl \
                 --with-openssl-dir=${STAGING_DIR} \
@@ -96,6 +113,7 @@ jobs:
               cmake .. \
                 -DCMAKE_BUILD_TYPE=${BUILD_TYPE} \
                 -DCMAKE_INSTALL_PREFIX=${STAGING_DIR} \
+                -DCMAKE_INSTALL_LIBDIR=lib \
                 -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
                 -DBUILD_SHARED_LIBS=OFF && \
               make -j$(nproc) && \
@@ -171,24 +189,29 @@ jobs:
 
       - name: 构建 Docker 镜像
         run: |
-          docker build \
-            --build-arg BASE_IMAGE=${{ github.event.inputs.base_image }} \
+          docker build --platform "$PLATFORM" \
+            --build-arg BASE_IMAGE="$BASE_IMAGE" \
             --build-arg BUILD_TYPE=Release \
             -t mediakit:latest \
             .
 
-      - name: 校验容器运行时依赖
+      - name: 校验镜像架构、运行时依赖和版本
         run: |
+          actual=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' mediakit:latest)
+          echo "目标平台: $PLATFORM，镜像平台: $actual"
+          test "$actual" = "$PLATFORM"
           docker run --rm --entrypoint /bin/sh mediakit:latest -c "
             ldd ./MediaServer | tee /tmp/mediakit-ldd.txt && \
             ! grep -q 'not found' /tmp/mediakit-ldd.txt && \
             ! grep -Eq 'lib(ssl|crypto|srtp|usrsctp|stdc\\+\\+|gcc_s)\\.so' /tmp/mediakit-ldd.txt
           "
+          docker run --rm mediakit:latest --version
 
       - name: 导出镜像
+        shell: bash
         run: |
-          docker save mediakit:latest | gzip > mediakit-docker.tar.gz
-          ls -lh mediakit-docker.tar.gz
+          docker save mediakit:latest | gzip > "$ARCHIVE"
+          ls -lh "$ARCHIVE"
 
       - name: 设置环境变量
         run: echo "DATE=$(date +%Y-%m-%d)" >> $GITHUB_ENV
@@ -196,7 +219,7 @@ jobs:
       - name: 上传 Docker 镜像
         uses: actions/upload-artifact@v4
         with:
-          name: MediaKit_Docker_${{ env.DATE }}
-          path: mediakit-docker.tar.gz
+          name: MediaKit_Docker_${{ matrix.arch }}_${{ env.DATE }}
+          path: ${{ env.ARCHIVE }}
           if-no-files-found: error
           retention-days: 90
